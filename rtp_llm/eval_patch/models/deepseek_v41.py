@@ -35,9 +35,11 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import importlib.util
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 from typing import Any, Callable
 
@@ -166,6 +168,25 @@ def _install_config_hook(cfg: EvalPatchConfig) -> None:
 
     DeepSeekV41._create_config = _patched_create_config
     DeepSeekV41._rtp_eval_patch_cfg_hooked = True
+
+    # Pure-BF16 checkpoints exported from Megatron-Bridge omit ``quantization_config`` in
+    # config.json, which otherwise raises KeyError in DashSc / DeepseekV41Renderer.
+    try:
+        from rtp_llm.config.dsv41_config import V41Config
+    except Exception:
+        return
+    if not getattr(V41Config, "_rtp_eval_patch_from_dict_hooked", False):
+        orig_v41_from_dict = V41Config.from_dict.__func__
+
+        @classmethod
+        def _patched_v41_from_dict(cls, source):
+            if "quantization_config" not in source:
+                source = dict(source)
+                source["quantization_config"] = {}
+            return orig_v41_from_dict(cls, source)
+
+        V41Config.from_dict = _patched_v41_from_dict
+        V41Config._rtp_eval_patch_from_dict_hooked = True
 
 
 def _build_weight_classes():
@@ -949,6 +970,13 @@ def _install_kv_cache_hooks(cfg: EvalPatchConfig) -> None:
     if getattr(dsv41_kv_cache, "_rtp_eval_patch_fp8_global_kv_hooked", False):
         return
 
+    # Under 528B FP8 Global KV, the 288B-only fused decode_global / full_overlap paths are
+    # bypassed; keep sparse-plan helpers on the capturing stream so CUDA graph capture does
+    # not observe an uncaptured cross-stream dependency (cudaErrorStreamCaptureIsolation).
+    os.environ.setdefault("DSV41_OVERLAP_SPARSE_PLAN", "0")
+    os.environ.setdefault("DSV41_OVERLAP_GLOBAL_QKV", "0")
+    os.environ.setdefault("DSV41_FULL_DECODE_MULTISTREAM", "0")
+
     # 1. KV cache descriptor sizing: 288B -> 528B for CSA_KV / HCA_KV global pools.
     orig_build_descs = dsv41_kv_cache.build_v41_kv_cache_spec_descs
 
@@ -1100,11 +1128,81 @@ def _install_mmap_cleanup_hook(cfg: EvalPatchConfig) -> None:
     ModelLoader._rtp_eval_patch_mmap_hooked = True
 
 
+def _install_renderer_hook(cfg: EvalPatchConfig) -> None:
+    """Allow ``DeepseekV41Renderer`` to resolve ``encoding/encoding.py`` from fallback paths.
+
+    Megatron-Bridge QAD checkpoints export weights, config, and tokenizer files without
+    duplicating the upstream ``encoding/`` helper folder. When ``<ckpt>/encoding/encoding.py``
+    is absent, search ``RTP_EVAL_PATCH_ENCODING_DIR`` and ``TOKENIZER_PATH`` in order.
+    """
+    try:
+        from rtp_llm.config.dsv41_config import V41Config
+        from rtp_llm.multimodal.multimodal_mixins.deepseek_v41.deepseek_v41_processor import (
+            V41ImageProcessorConfig,
+        )
+        from rtp_llm.openai.renderers.deepseekv41_renderer import DeepseekV41Renderer
+    except Exception:
+        return
+
+    if getattr(DeepseekV41Renderer, "_rtp_eval_patch_encoding_hooked", False):
+        return
+
+    orig_load_encoding = DeepseekV41Renderer._load_encoding_module
+
+    def _resolve_encoding_script(self, ckpt_path: str) -> str | None:
+        candidates: list[str] = []
+        env_dir = (os.environ.get("RTP_EVAL_PATCH_ENCODING_DIR") or "").strip()
+        if env_dir:
+            candidates.extend(
+                [
+                    os.path.join(env_dir, "encoding.py"),
+                    os.path.join(env_dir, "encoding", "encoding.py"),
+                ]
+            )
+        for base in (
+            os.environ.get("TOKENIZER_PATH"),
+            getattr(getattr(self, "renderer_params", None), "tokenizer_path", None),
+        ):
+            if base:
+                candidates.append(os.path.join(str(base), "encoding", "encoding.py"))
+        for candidate in candidates:
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+
+    @functools.wraps(orig_load_encoding)
+    def _patched_load_encoding(self, ckpt_path: str):
+        primary = os.path.join(ckpt_path, "encoding", "encoding.py")
+        if os.path.isfile(primary):
+            return orig_load_encoding(self, ckpt_path)
+        fallback = _resolve_encoding_script(self, ckpt_path)
+        if fallback is None:
+            return orig_load_encoding(self, ckpt_path)
+        spec = importlib.util.spec_from_file_location("rtp_deepseek_v41_encoding", fallback)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load V4.1 fallback encoder: {fallback}")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        v41_cfg = V41Config.from_path(ckpt_path)
+        self.image_token_id = v41_cfg.image_token_id
+        self.image_processor_config = V41ImageProcessorConfig.from_model_config(v41_cfg)
+        logger.info(
+            "[rtp_eval_patch] Loaded DeepSeek-V4.1 encoding.py from fallback path %s",
+            fallback,
+        )
+        return module
+
+    DeepseekV41Renderer._load_encoding_module = _patched_load_encoding
+    DeepseekV41Renderer._rtp_eval_patch_encoding_hooked = True
+
+
 def install_deepseek_v41_patch(cfg: EvalPatchConfig) -> None:
     """Install all DeepSeek-V4.1-Flash real-quantization hooks into RTP-LLM."""
     global _ACTIVE_CFG
     _ACTIVE_CFG = cfg
     _install_config_hook(cfg)
+    _install_renderer_hook(cfg)
     _install_weight_hooks(cfg)
     _install_engram_hook(cfg)
     _install_moe_strategy_hooks(cfg)

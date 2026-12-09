@@ -26,6 +26,22 @@ from rtp_llm.utils.scr.template_utils import (
 setup_logging()
 
 
+def _install_eval_patch(role: str) -> None:
+    """Activate optional training-aligned QAD real-quant eval patch when enabled."""
+    if os.environ.get("RTP_EVAL_PATCH_ENABLE", "0").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return
+    from rtp_llm.eval_patch import auto_install_from_env
+
+    installed = auto_install_from_env()
+    if installed:
+        logging.info("RTP eval patch installed for %s: %s", role, installed)
+
+
 def _install_hot_hook_runtime(role: str, py_env_configs) -> None:
     """Install the hot hook runtime from the parsed config.
 
@@ -69,6 +85,7 @@ def start_dash_sc_server(
     _install_hot_hook_runtime(
         f"dash_sc_rank_{local_rank}_server_{server_id}", py_env_configs
     )
+    _install_eval_patch(f"dash_sc_rank_{local_rank}_server_{server_id}")
     logging.info(
         f"[PROCESS_START]Start dash_sc server process rank_{local_rank}_server_{server_id}"
     )
