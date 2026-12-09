@@ -566,6 +566,16 @@ py_library(
 )
 
 py_library(
+    name = "eval_patch",
+    srcs = glob([
+        "eval_patch/**/*.py",
+    ]),
+    deps = [
+        ":torch",
+    ],
+)
+
+py_library(
     name = "sdk",
     srcs = [
         '__init__.py',
@@ -600,6 +610,7 @@ py_library(
         ":blobfile",
         ":partial_json_parser",
         ":utils",
+        ":eval_patch",
         ":config_ops",
         ":warmup",
         ":numa",

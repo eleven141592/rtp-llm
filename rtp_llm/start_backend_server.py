@@ -68,6 +68,22 @@ def _install_hot_hook_runtime(role: str, py_env_configs) -> None:
         logging.error("failed to install RTP hot hook runtime for %s: %s", role, e)
 
 
+def _install_eval_patch(role: str) -> None:
+    """Activate optional training-aligned QAD real-quant eval patch when enabled."""
+    if os.environ.get("RTP_EVAL_PATCH_ENABLE", "0").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return
+    from rtp_llm.eval_patch import auto_install_from_env
+
+    installed = auto_install_from_env()
+    if installed:
+        logging.info("RTP eval patch installed for %s: %s", role, installed)
+
+
 def _send_pipe_status(
     pipe_writer,
     status: str,
@@ -203,6 +219,7 @@ def local_rank_start(
         arm_parent_death_sigkill(expected_parent_pid)
     py_env_configs.runtime_config.prefill_progress_slot = prefill_progress_slot or ""
     _install_hot_hook_runtime(f"backend_rank_{world_rank}", py_env_configs)
+    _install_eval_patch(f"backend_rank_{world_rank}")
     backend_manager = None
     logging.info(f"[PROCESS_START]Start local rank process")
 

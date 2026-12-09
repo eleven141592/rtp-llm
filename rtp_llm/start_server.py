@@ -79,6 +79,22 @@ def _install_hot_hook_runtime(role: str, py_env_configs) -> None:
         logging.error("failed to install RTP hot hook runtime for %s: %s", role, e)
 
 
+def _install_eval_patch(role: str) -> None:
+    """Activate optional training-aligned QAD real-quant eval patch when enabled."""
+    if os.environ.get("RTP_EVAL_PATCH_ENABLE", "0").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return
+    from rtp_llm.eval_patch import auto_install_from_env
+
+    installed = auto_install_from_env()
+    if installed:
+        logging.info("RTP eval patch installed for %s: %s", role, installed)
+
+
 def _build_scr_participant_manifest(
     py_env_configs: PyEnvConfigs,
 ) -> ScrParticipantManifest | None:
@@ -1012,6 +1028,7 @@ def main():
     ignore_sigpipe("at server start")
     py_env_configs: PyEnvConfigs = setup_args()
     _install_hot_hook_runtime("main", py_env_configs)
+    _install_eval_patch("main")
     setup_and_configure_server(py_env_configs)
     start_server(py_env_configs)
 
